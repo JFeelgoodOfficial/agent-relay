@@ -169,6 +169,7 @@ uniform vec2 uTexel;
 uniform vec3 uSun;           // object space
 uniform vec3 uCam;           // object space
 uniform float uTime;
+uniform float uHasLava;      // 0 when there are no volcanoes, so lava can never show by accident
 ${LATLON_UV}
 ${NOISE}
 
@@ -226,7 +227,7 @@ void main(){
   col = mix(col, vec3(0.42, 0.40, 0.38) * diffuse, clamp(cityLight, 0.0, 1.0) * 0.25 * day);
 
   // lava: glows by day, blazes at night, flickers slowly
-  float lava = lavaV;
+  float lava = lavaV * uHasLava;
   float pulse = 0.8 + 0.2 * sin(uTime * 1.7 + n.x * 40.0) + 0.15 * vnoise(n * 300.0 + vec3(uTime * 0.3));
   col += vec3(1.0, 0.28, 0.03) * lava * pulse * (0.5 + 2.5 * night);
 

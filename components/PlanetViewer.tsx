@@ -41,6 +41,7 @@ export default function PlanetViewer() {
     return () => window.removeEventListener("resize", check);
   }, []);
   const [error, setError] = useState<string | null>(null);
+  const [diag, setDiag] = useState<string | null>(null);
   const api = useRef<{
     setWorld: (w: World) => void;
     focus: (c: City, dist?: number) => void;
@@ -126,6 +127,8 @@ export default function PlanetViewer() {
     const rtOpts = { type: THREE.UnsignedByteType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false, wrapS: THREE.RepeatWrapping, depthBuffer: false };
     const albedoRT = new THREE.WebGLRenderTarget(texW, texH, rtOpts);
     const extraRT = new THREE.WebGLRenderTarget(texW, texH, rtOpts);
+    renderer.initRenderTarget(albedoRT); // allocate now so nothing samples an empty texture
+    renderer.initRenderTarget(extraRT);
     const bakeMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: bakeVertex,
@@ -164,14 +167,49 @@ export default function PlanetViewer() {
         const v = toVec(s.lat, s.lon);
         (cloudMat.uniforms.uVolc.value[i] as THREE.Vector4).set(v.x, v.y, v.z, s.radiusKm / 6371);
       });
-      u.uMode.value = 0;
-      renderer.setRenderTarget(albedoRT);
-      renderer.render(bakeScene, bakeCam);
-      u.uMode.value = 1;
-      renderer.setRenderTarget(extraRT);
-      renderer.render(bakeScene, bakeCam);
-      renderer.setRenderTarget(null);
+      surfaceMat.uniforms.uHasLava.value = volcs.length > 0 ? 1 : 0;
+      // Queue the bake as small horizontal strips, a few per frame. Phones can abort one
+      // long GPU job; many short ones finish fine.
+      bakeQueue = [];
+      for (const [mode, rt] of [[0, albedoRT], [1, extraRT]] as const)
+        for (let y = 0; y < texH; y += STRIP) bakeQueue.push({ mode, rt, y });
     };
+    const STRIP = 64;
+    let bakeQueue: { mode: number; rt: THREE.WebGLRenderTarget; y: number }[] = [];
+    let checked = false;
+    const runBake = (budget: number) => {
+      for (let i = 0; i < budget && bakeQueue.length; i++) {
+        const job = bakeQueue.shift()!;
+        bakeMat.uniforms.uMode.value = job.mode;
+        job.rt.scissor.set(0, job.y, texW, STRIP);
+        job.rt.scissorTest = true;
+        renderer.setRenderTarget(job.rt);
+        renderer.render(bakeScene, bakeCam);
+        job.rt.scissorTest = false;
+      }
+      renderer.setRenderTarget(null);
+      if (!bakeQueue.length && !checked) {
+        checked = true;
+        // Sanity check: read a few texels back. All zero means this GPU didn't bake.
+        const px = new Uint8Array(4);
+        let sum = 0;
+        for (const [x, y] of [[0.3, 0.5], [0.6, 0.4], [0.8, 0.7]]) {
+          renderer.readRenderTargetPixels(albedoRT, Math.floor(x * texW), Math.floor(y * texH), 1, 1, px);
+          sum += px[0] + px[1] + px[2] + px[3];
+        }
+        if (sum === 0) setDiag(`Terrain didn't render on this device (${gpuName()}).`);
+      }
+    };
+    const gpuName = () => {
+      const gl = renderer.getContext();
+      const ext = gl.getExtension("WEBGL_debug_renderer_info");
+      return String(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER));
+    };
+    renderer.debug.onShaderError = (gl, program, vs, fs) => {
+      const log = (gl.getShaderInfoLog(fs) || gl.getShaderInfoLog(vs) || gl.getProgramInfoLog(program) || "").slice(0, 160);
+      setDiag(`Shader error on ${gpuName()}: ${log}`);
+    };
+    renderer.domElement.addEventListener("webglcontextlost", () => setDiag(`Graphics reset on ${gpuName()}. Reload the page.`));
 
     const planet = new THREE.Group();
     scene.add(planet);
@@ -186,6 +224,7 @@ export default function PlanetViewer() {
         uSun: { value: new THREE.Vector3() },
         uCam: { value: new THREE.Vector3() },
         uTime: { value: 0 },
+        uHasLava: { value: 0 },
       },
     });
     planet.add(new THREE.Mesh(new THREE.SphereGeometry(1, 256, 128), surfaceMat));
@@ -273,6 +312,7 @@ export default function PlanetViewer() {
     const tick = () => {
       frame = requestAnimationFrame(tick);
       if (paused.current) return;
+      runBake(mobile ? 3 : 8);
       clock.update();
       const dt = Math.min(clock.getDelta(), 0.1);
       const t = clock.getElapsed();
@@ -335,6 +375,11 @@ export default function PlanetViewer() {
         .panel a{color:#9cc3ff;cursor:pointer}
       `}</style>
       {visit && <CityView city={visit.city} sunElevation={visit.sun} onClose={() => setVisit(null)} />}
+      {diag && (
+        <div style={{ position: "absolute", left: 12, right: 12, bottom: 12, fontSize: 11, opacity: 0.85, background: "rgba(80,20,20,.75)", padding: "6px 10px", borderRadius: 6, zIndex: 5 }}>
+          {diag}
+        </div>
+      )}
       {error && <div style={{ position: "absolute", top: "40%", width: "100%", textAlign: "center" }}>{error}</div>}
       <div style={{ position: "absolute", top: 20, left: 24, pointerEvents: "none" }}>
         <div style={{ fontSize: 12, letterSpacing: ".3em", opacity: 0.6, textTransform: "uppercase" }}>Shared world</div>
