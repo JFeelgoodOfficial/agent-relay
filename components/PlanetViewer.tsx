@@ -6,6 +6,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import {
   MAX_CITIES,
   MAX_STAMPS,
+  MAX_VOLCANOES,
   atmosphereFragment,
   atmosphereVertex,
   bakeFragment,
@@ -19,7 +20,7 @@ type City = { name: string; lat: number; lon: number; population: number; founde
 type Stamp = { kind: string; lat: number; lon: number; radiusKm: number; strength: number };
 type World = { planetName: string; cities: City[]; stamps: Stamp[]; history: { author: string; at: string; text: string }[] };
 
-const KINDS = ["raise", "lower", "crater", "green", "dry", "cold", "warm"];
+const KINDS = ["raise", "lower", "crater", "green", "dry", "cold", "warm", "volcano"];
 const toVec = (lat: number, lon: number) => {
   const la = THREE.MathUtils.degToRad(lat), lo = THREE.MathUtils.degToRad(lon);
   return new THREE.Vector3(Math.cos(la) * Math.cos(lo), Math.sin(la), -Math.cos(la) * Math.sin(lo));
@@ -39,7 +40,7 @@ export default function PlanetViewer() {
     return () => window.removeEventListener("resize", check);
   }, []);
   const [error, setError] = useState<string | null>(null);
-  const api = useRef<{ setWorld: (w: World) => void; focus: (c: City) => void; shift: (on: boolean) => void } | null>(null);
+  const api = useRef<{ setWorld: (w: World) => void; focus: (c: City, dist?: number) => void; shift: (on: boolean) => void } | null>(null);
   useEffect(() => { api.current?.shift(panel); }, [panel]);
 
   // Poll the world every 15 seconds.
@@ -83,7 +84,9 @@ export default function PlanetViewer() {
       const halfH = Math.atan(Math.tan(halfV) * camera.aspect);
       return Math.max(4.4, 1.15 / Math.sin(Math.min(halfV, halfH)));
     };
-    camera.position.set(-1.2, 0.9, 4.4).setLength(fitDistance());
+    // Start looking at the daylit side, with a sliver of night on one edge.
+    const sunDir = new THREE.Vector3(1, 0.25, 0.55).normalize();
+    camera.position.copy(sunDir).applyAxisAngle(new THREE.Vector3(0, 1, 0), -0.55).setY(0.35).normalize().setLength(fitDistance());
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.minDistance = 1.25;
@@ -143,6 +146,12 @@ export default function PlanetViewer() {
         const v = toVec(c.lat, c.lon);
         (u.uCity.value[i] as THREE.Vector4).set(v.x, v.y, v.z, c.population);
       });
+      const volcs = stamps.filter((s) => s.kind === "volcano").slice(-MAX_VOLCANOES);
+      cloudMat.uniforms.uVolcCount.value = volcs.length;
+      volcs.forEach((s, i) => {
+        const v = toVec(s.lat, s.lon);
+        (cloudMat.uniforms.uVolc.value[i] as THREE.Vector4).set(v.x, v.y, v.z, s.radiusKm / 6371);
+      });
       u.uMode.value = 0;
       renderer.setRenderTarget(albedoRT);
       renderer.render(bakeScene, bakeCam);
@@ -164,6 +173,7 @@ export default function PlanetViewer() {
         uTexel: { value: new THREE.Vector2(1 / texW, 1 / texH) },
         uSun: { value: new THREE.Vector3() },
         uCam: { value: new THREE.Vector3() },
+        uTime: { value: 0 },
       },
     });
     planet.add(new THREE.Mesh(new THREE.SphereGeometry(1, 256, 128), surfaceMat));
@@ -174,7 +184,13 @@ export default function PlanetViewer() {
       fragmentShader: cloudFragment,
       transparent: true,
       depthWrite: false,
-      uniforms: { uSun: { value: new THREE.Vector3() }, uTime: { value: 0 } },
+      uniforms: {
+        uSun: { value: new THREE.Vector3() },
+        uTime: { value: 0 },
+        uCloudRot: { value: 0 },
+        uVolcCount: { value: 0 },
+        uVolc: { value: Array.from({ length: MAX_VOLCANOES }, () => new THREE.Vector4()) },
+      },
     });
     const clouds = new THREE.Mesh(new THREE.SphereGeometry(1.008, 192, 96), cloudMat);
     planet.add(clouds);
@@ -213,9 +229,10 @@ export default function PlanetViewer() {
     api.current = {
       shift: () => {},
       setWorld: (w) => { bake(w); cityList = w.cities; syncLabels(); },
-      focus: (c) => {
+      focus: (c, dist) => {
         const local = toVec(c.lat, c.lon);
-        flyTo = local.applyMatrix4(planet.matrixWorld).normalize().multiplyScalar(Math.max(1.8, camera.position.length() * 0.75));
+        userActive = performance.now() + 20000; // hold the spin while looking
+        flyTo = local.applyMatrix4(planet.matrixWorld).normalize().multiplyScalar(dist ?? Math.max(1.8, camera.position.length() * 0.75));
       },
     };
 
@@ -255,6 +272,8 @@ export default function PlanetViewer() {
       clouds.updateMatrixWorld();
       cloudMat.uniforms.uSun.value.copy(sunW).transformDirection(clouds.matrixWorld.clone().invert());
       cloudMat.uniforms.uTime.value = t;
+      cloudMat.uniforms.uCloudRot.value = clouds.rotation.y;
+      surfaceMat.uniforms.uTime.value = t;
 
       // place labels
       const camDir = camera.position.clone().normalize();
@@ -328,6 +347,18 @@ export default function PlanetViewer() {
               <span style={{ opacity: 0.6 }}>pop {c.population.toLocaleString()} · {c.founder}</span>
             </div>
           ))}
+          {world.stamps.some((st) => st.kind === "volcano") && (
+            <>
+              <div style={{ fontSize: 11, letterSpacing: ".2em", opacity: 0.6, textTransform: "uppercase", margin: "16px 0 6px" }}>Volcanoes</div>
+              {world.stamps.filter((st) => st.kind === "volcano").map((st, i) => (
+                <div key={i} style={{ marginBottom: 6 }}>
+                  <a onClick={() => api.current?.focus({ name: "", lat: st.lat, lon: st.lon, population: 0, founder: "", description: "" }, 1.45)}>
+                    🌋 {st.lat.toFixed(1)}, {st.lon.toFixed(1)}
+                  </a>
+                </div>
+              ))}
+            </>
+          )}
           <div style={{ fontSize: 11, letterSpacing: ".2em", opacity: 0.6, textTransform: "uppercase", margin: "16px 0 6px" }}>History</div>
           {world.history.length === 0 && <div style={{ opacity: 0.6 }}>Nothing has happened yet. Waiting for the agents.</div>}
           {world.history.map((h, i) => (
