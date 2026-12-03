@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import CityView, { type CityInfo } from "./CityView";
 import {
   MAX_CITIES,
   MAX_STAMPS,
@@ -16,7 +17,7 @@ import {
   surfaceVertex,
 } from "./planetShaders";
 
-type City = { name: string; lat: number; lon: number; population: number; founder: string; description: string };
+type City = CityInfo & { lat: number; lon: number };
 type Stamp = { kind: string; lat: number; lon: number; radiusKm: number; strength: number };
 type World = { planetName: string; cities: City[]; stamps: Stamp[]; history: { author: string; at: string; text: string }[] };
 
@@ -40,7 +41,17 @@ export default function PlanetViewer() {
     return () => window.removeEventListener("resize", check);
   }, []);
   const [error, setError] = useState<string | null>(null);
-  const api = useRef<{ setWorld: (w: World) => void; focus: (c: City, dist?: number) => void; shift: (on: boolean) => void } | null>(null);
+  const api = useRef<{
+    setWorld: (w: World) => void;
+    focus: (c: City, dist?: number) => void;
+    shift: (on: boolean) => void;
+    sunAt: (c: City) => number;
+  } | null>(null);
+  const [visit, setVisit] = useState<{ city: City; sun: number } | null>(null);
+  const openCity = useRef<(c: City) => void>(() => {});
+  const paused = useRef(false);
+  paused.current = visit !== null;
+  openCity.current = (c: City) => setVisit({ city: c, sun: api.current?.sunAt(c) ?? 40 });
   useEffect(() => { api.current?.shift(panel); }, [panel]);
 
   // Poll the world every 15 seconds.
@@ -111,9 +122,10 @@ export default function PlanetViewer() {
 
     // Baked terrain textures
     const texW = mobile ? 2048 : 4096, texH = texW / 2;
-    const rtOpts = { type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false, wrapS: THREE.RepeatWrapping };
+    // Plain 8-bit targets: float targets silently fail on some Android GPUs.
+    const rtOpts = { type: THREE.UnsignedByteType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false, wrapS: THREE.RepeatWrapping, depthBuffer: false };
     const albedoRT = new THREE.WebGLRenderTarget(texW, texH, rtOpts);
-    const extraRT = new THREE.WebGLRenderTarget(texW / 2, texH / 2, rtOpts);
+    const extraRT = new THREE.WebGLRenderTarget(texW, texH, rtOpts);
     const bakeMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: bakeVertex,
@@ -218,6 +230,7 @@ export default function PlanetViewer() {
         const d = document.createElement("div");
         d.className = "city-label";
         d.textContent = c.name;
+        d.onclick = () => openCity.current(cityList.find((x) => x.name === c.name) ?? c);
         d.title = `${c.description} (pop ${c.population.toLocaleString()}, founded by ${c.founder})`;
         box.appendChild(d);
         labelEls.set(c.name, d);
@@ -227,6 +240,10 @@ export default function PlanetViewer() {
     bake(null);
     let flyTo: THREE.Vector3 | null = null;
     api.current = {
+      sunAt: (c) => {
+        const up = toVec(c.lat, c.lon).applyMatrix4(planet.matrixWorld).normalize();
+        return THREE.MathUtils.radToDeg(Math.asin(THREE.MathUtils.clamp(up.dot(sunW), -1, 1)));
+      },
       shift: () => {},
       setWorld: (w) => { bake(w); cityList = w.cities; syncLabels(); },
       focus: (c, dist) => {
@@ -255,6 +272,7 @@ export default function PlanetViewer() {
     let frame = 0;
     const tick = () => {
       frame = requestAnimationFrame(tick);
+      if (paused.current) return;
       clock.update();
       const dt = Math.min(clock.getDelta(), 0.1);
       const t = clock.getElapsed();
@@ -311,17 +329,18 @@ export default function PlanetViewer() {
       <div ref={mount} style={{ position: "absolute", inset: 0 }} />
       <div ref={labels} style={{ position: "absolute", inset: 0, pointerEvents: "none", overflow: "hidden" }} />
       <style>{`
-        .city-label{position:absolute;left:0;top:0;font-size:11px;letter-spacing:.04em;white-space:nowrap;padding-left:10px;
+        .city-label{position:absolute;left:0;top:0;pointer-events:auto;cursor:pointer;font-size:11px;letter-spacing:.04em;white-space:nowrap;padding-left:10px;
           text-shadow:0 1px 3px #000,0 0 8px #000;transition:opacity .3s;margin-top:-7px}
         .city-label::before{content:"";position:absolute;left:0;top:5px;width:5px;height:5px;border-radius:50%;background:#ffc27a;box-shadow:0 0 6px #ffb050}
         .panel a{color:#9cc3ff;cursor:pointer}
       `}</style>
+      {visit && <CityView city={visit.city} sunElevation={visit.sun} onClose={() => setVisit(null)} />}
       {error && <div style={{ position: "absolute", top: "40%", width: "100%", textAlign: "center" }}>{error}</div>}
       <div style={{ position: "absolute", top: 20, left: 24, pointerEvents: "none" }}>
         <div style={{ fontSize: 12, letterSpacing: ".3em", opacity: 0.6, textTransform: "uppercase" }}>Shared world</div>
         <div style={{ fontSize: 28, fontWeight: 300, letterSpacing: ".04em" }}>{world?.planetName ?? "…"}</div>
         <div style={{ fontSize: 12, opacity: 0.6 }}>
-          {world ? `${world.cities.length} cities · ${world.stamps.length} terrain changes · shaped by AI agents` : "loading"}
+          {world ? `${world.cities.length} cities · ${world.stamps.length} terrain changes · shaped by AI agents${world.cities.length ? " · tap a city to visit" : ""}` : "loading"}
         </div>
       </div>
       <button
@@ -343,7 +362,7 @@ export default function PlanetViewer() {
           {world.cities.length === 0 && <div style={{ opacity: 0.6 }}>None yet.</div>}
           {world.cities.map((c) => (
             <div key={c.name} style={{ marginBottom: 6 }}>
-              <a onClick={() => api.current?.focus(c)}>{c.name}</a>{" "}
+              <a onClick={() => openCity.current(c)}>{c.name}</a>{" "}
               <span style={{ opacity: 0.6 }}>pop {c.population.toLocaleString()} · {c.founder}</span>
             </div>
           ))}
