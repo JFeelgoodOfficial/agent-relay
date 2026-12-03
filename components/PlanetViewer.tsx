@@ -129,6 +129,14 @@ export default function PlanetViewer() {
     const extraRT = new THREE.WebGLRenderTarget(texW, texH, rtOpts);
     renderer.initRenderTarget(albedoRT); // allocate now so nothing samples an empty texture
     renderer.initRenderTarget(extraRT);
+    const dataTex = (w: number, h: number) => {
+      const t = new THREE.DataTexture(new Float32Array(w * h * 4), w, h, THREE.RGBAFormat, THREE.FloatType);
+      t.minFilter = t.magFilter = THREE.NearestFilter;
+      t.needsUpdate = true;
+      return t;
+    };
+    const stampTex = dataTex(MAX_STAMPS, 2);
+    const cityTex = dataTex(MAX_CITIES, 1);
     const bakeMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: bakeVertex,
@@ -136,10 +144,9 @@ export default function PlanetViewer() {
       uniforms: {
         uMode: { value: 0 },
         uStampCount: { value: 0 },
-        uStampA: { value: Array.from({ length: MAX_STAMPS }, () => new THREE.Vector4()) },
-        uStampB: { value: Array.from({ length: MAX_STAMPS }, () => new THREE.Vector4()) },
+        uStampTex: { value: stampTex },
         uCityCount: { value: 0 },
-        uCity: { value: Array.from({ length: MAX_CITIES }, () => new THREE.Vector4()) },
+        uCityTex: { value: cityTex },
       },
     });
     const bakeScene = new THREE.Scene();
@@ -150,17 +157,23 @@ export default function PlanetViewer() {
       const u = bakeMat.uniforms;
       const stamps = w?.stamps.slice(-MAX_STAMPS) ?? [];
       u.uStampCount.value = stamps.length;
+      const sd = stampTex.image.data as Float32Array;
+      sd.fill(0);
       stamps.forEach((s, i) => {
         const v = toVec(s.lat, s.lon);
-        (u.uStampA.value[i] as THREE.Vector4).set(v.x, v.y, v.z, s.radiusKm);
-        (u.uStampB.value[i] as THREE.Vector4).set(Math.max(0, KINDS.indexOf(s.kind)), s.strength, 0, 0);
+        sd.set([v.x, v.y, v.z, s.radiusKm], i * 4);
+        sd.set([Math.max(0, KINDS.indexOf(s.kind)), s.strength, 0, 0], (MAX_STAMPS + i) * 4);
       });
+      stampTex.needsUpdate = true;
       const cities = w?.cities.slice(0, MAX_CITIES) ?? [];
       u.uCityCount.value = cities.length;
+      const cd = cityTex.image.data as Float32Array;
+      cd.fill(0);
       cities.forEach((c, i) => {
         const v = toVec(c.lat, c.lon);
-        (u.uCity.value[i] as THREE.Vector4).set(v.x, v.y, v.z, c.population);
+        cd.set([v.x, v.y, v.z, c.population], i * 4);
       });
+      cityTex.needsUpdate = true;
       const volcs = stamps.filter((s) => s.kind === "volcano").slice(-MAX_VOLCANOES);
       cloudMat.uniforms.uVolcCount.value = volcs.length;
       volcs.forEach((s, i) => {

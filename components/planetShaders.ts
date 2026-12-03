@@ -40,10 +40,11 @@ in vec2 vUv;
 out vec4 outColor;
 uniform int uMode;
 uniform int uStampCount;
-uniform vec4 uStampA[${MAX_STAMPS}]; // xyz = center, w = radius km
-uniform vec4 uStampB[${MAX_STAMPS}]; // x = kind, y = strength
+// Stamps and cities come in as small float textures, not uniform arrays: phone GPUs
+// (e.g. Adreno 650) allow only 256 uniform vectors per shader.
+uniform highp sampler2D uStampTex;  // row 0: xyz = center, w = radius km; row 1: x = kind, y = strength
 uniform int uCityCount;
-uniform vec4 uCity[${MAX_CITIES}];   // xyz = center, w = population
+uniform highp sampler2D uCityTex;   // row 0: xyz = center, w = population
 const float R = 6371.0;
 ${NOISE}
 
@@ -57,7 +58,7 @@ vec3 terrain(vec3 p, float latDeg, out float gLava, out float gBasalt){
   float temp = 1.0 - pow(abs(latDeg) / 90.0, 1.5) * 1.1 + (fbm(p * 3.0 + vec3(40.0), 3) - 0.5) * 0.25;
   for (int i = 0; i < ${MAX_STAMPS}; i++){
     if (i >= uStampCount) break;
-    vec4 a = uStampA[i]; vec4 b = uStampB[i];
+    vec4 a = texelFetch(uStampTex, ivec2(i, 0), 0); vec4 b = texelFetch(uStampTex, ivec2(i, 1), 0);
     float d = acos(clamp(dot(p, a.xyz), -1.0, 1.0)) * R;
     float f = 1.0 - smoothstep(0.0, a.w, d);
     float k = b.y * f; int kind = int(b.x + 0.5);
@@ -121,7 +122,7 @@ void main(){
     float light = 0.0;
     for (int i = 0; i < ${MAX_CITIES}; i++){
       if (i >= uCityCount) break;
-      vec4 c = uCity[i];
+      vec4 c = texelFetch(uCityTex, ivec2(i, 0), 0);
       float d = acos(clamp(dot(p, c.xyz), -1.0, 1.0)) * R;
       float size = 40.0 + 28.0 * log(1.0 + c.w / 1000.0);
       float core = exp(-pow(d / size, 2.0));
