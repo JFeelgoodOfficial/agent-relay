@@ -47,9 +47,8 @@ uniform vec4 uCity[${MAX_CITIES}];   // xyz = center, w = population
 const float R = 6371.0;
 ${NOISE}
 
-float gLava = 0.0;    // lava glow, set by terrain()
-float gBasalt = 0.0;  // dark volcanic rock, set by terrain()
-vec3 terrain(vec3 p, float latDeg){
+// lava = glow from volcanoes, basalt = dark volcanic rock (0..1)
+vec3 terrain(vec3 p, float latDeg, out float gLava, out float gBasalt){
   gLava = 0.0; gBasalt = 0.0;
   float elev = (fbm(p * 1.4 + vec3(3.1, 1.7, 5.3), 7) - 0.47) * 2.4;
   float r = ridged(p * 3.1 + vec3(11.0, 2.0, 7.0), 5);
@@ -105,6 +104,13 @@ vec3 landColor(vec3 p, float elev, float temp, float moist){
   return c * (0.82 + 0.36 * detail);
 }
 
+// Textures are plain 8-bit (works on every phone). Elevation is split across two
+// channels for precision: e01 = hi + lo / 255, elevation = e01 * 4 - 1.5.
+vec2 encodeElev(float elev){
+  float s = clamp((elev + 1.5) / 4.0, 0.0, 1.0) * 255.0;
+  return vec2(floor(s) / 255.0, fract(s));
+}
+
 void main(){
   float lon = (vUv.x * 2.0 - 1.0) * 3.14159265;
   float lat = (vUv.y - 0.5) * 3.14159265;
@@ -122,12 +128,14 @@ void main(){
       float sprawl = exp(-pow(d / (size * 2.6), 2.0)) * smoothstep(0.55, 0.75, vnoise(p * 900.0));
       light += (core * 1.2 + sprawl * 0.6) * (0.35 + 0.18 * log(1.0 + c.w / 1000.0));
     }
-    vec3 t = terrain(p, latDeg);
-    outColor = vec4(light, t.y, t.z, gLava);
+    float lavaA, basaltA;
+    vec3 t = terrain(p, latDeg, lavaA, basaltA);
+    outColor = vec4(clamp(light / 2.0, 0.0, 1.0), clamp((t.y + 0.5) / 2.0, 0.0, 1.0), encodeElev(t.x).y, clamp(lavaA / 4.0, 0.0, 1.0));
     return;
   }
 
-  vec3 t = terrain(p, latDeg);
+  float gLava, gBasalt;
+  vec3 t = terrain(p, latDeg, gLava, gBasalt);
   float elev = t.x, temp = t.y, moist = t.z;
   vec3 col;
   if (elev < 0.0) {
@@ -138,7 +146,7 @@ void main(){
     col = landColor(p, elev, temp, moist);
     col = mix(col, vec3(0.06, 0.055, 0.055) * (0.8 + 0.4 * fbm(p * 90.0, 3)), clamp(gBasalt, 0.0, 1.0) * 0.85);
   }
-  outColor = vec4(col, elev);
+  outColor = vec4(sqrt(clamp(col, 0.0, 1.0)), encodeElev(elev).x);
 }
 `;
 
@@ -155,8 +163,8 @@ export const surfaceFragment = /* glsl */ `
 precision highp float; precision highp int;
 in vec3 vPos;
 out vec4 outColor;
-uniform sampler2D uAlbedo;   // rgb albedo, a elevation
-uniform sampler2D uExtra;    // r city light, g temperature, b moisture
+uniform sampler2D uAlbedo;   // rgb sqrt(albedo), a elevation high byte
+uniform sampler2D uExtra;    // r city light / 2, g (temperature + 0.5) / 2, b elevation low byte, a lava / 4
 uniform vec2 uTexel;
 uniform vec3 uSun;           // object space
 uniform vec3 uCam;           // object space
@@ -164,18 +172,22 @@ uniform float uTime;
 ${LATLON_UV}
 ${NOISE}
 
+float elevAt(vec2 uv){ return (texture(uAlbedo, uv).a + texture(uExtra, uv).b / 255.0) * 4.0 - 1.5; }
+
 void main(){
   vec3 n = normalize(vPos);
   vec2 uv = toUv(n);
   vec4 A = texture(uAlbedo, uv);
   vec4 X = texture(uExtra, uv);
-  float elev = A.a;
+  A.rgb *= A.rgb;
+  float cityLight = X.r * 2.0, tempV = X.g * 2.0 - 0.5, lavaV = X.a * 4.0;
+  float elev = elevAt(uv);
   bool water = elev < 0.0;
 
   // terrain relief from the baked height map
   float lat = asin(n.y), lon = atan(-n.z, n.x);
-  float hE = max(texture(uAlbedo, uv + vec2(uTexel.x, 0.0)).a, 0.0) - max(texture(uAlbedo, uv - vec2(uTexel.x, 0.0)).a, 0.0);
-  float hN = max(texture(uAlbedo, uv + vec2(0.0, uTexel.y)).a, 0.0) - max(texture(uAlbedo, uv - vec2(0.0, uTexel.y)).a, 0.0);
+  float hE = max(elevAt(uv + vec2(uTexel.x, 0.0)), 0.0) - max(elevAt(uv - vec2(uTexel.x, 0.0)), 0.0);
+  float hN = max(elevAt(uv + vec2(0.0, uTexel.y)), 0.0) - max(elevAt(uv - vec2(0.0, uTexel.y)), 0.0);
   vec3 east = normalize(vec3(-sin(lon), 0.0, -cos(lon)));
   vec3 north = normalize(vec3(-sin(lat) * cos(lon), cos(lat), sin(lat) * sin(lon)));
   float relief = 1.3;
@@ -196,7 +208,7 @@ void main(){
     float waves = fbm(n * 220.0, 3);
     float spec = pow(max(dot(n, H), 0.0), 140.0 + waves * 120.0) * 2.4;
     float fres = 0.02 + 0.98 * pow(1.0 - max(dot(n, V), 0.0), 5.0);
-    col += vec3(1.0, 0.92, 0.78) * spec * day * (1.0 - smoothstep(0.02, 0.1, X.g) * 0.9);
+    col += vec3(1.0, 0.92, 0.78) * spec * day * (1.0 - smoothstep(0.02, 0.1, tempV) * 0.9);
     col += vec3(0.08, 0.16, 0.28) * fres * day * 0.6;
   }
 
@@ -209,12 +221,12 @@ void main(){
   // city lights on the night side
   float night = 1.0 - smoothstep(-0.2, 0.08, dot(n, L));
   float flicker = 0.8 + 0.4 * vnoise(n * 1400.0);
-  col += vec3(1.0, 0.62, 0.28) * X.r * night * flicker * 1.6;
+  col += vec3(1.0, 0.62, 0.28) * cityLight * night * flicker * 1.6;
   // cities faintly visible by day
-  col = mix(col, vec3(0.42, 0.40, 0.38) * diffuse, clamp(X.r, 0.0, 1.0) * 0.25 * day);
+  col = mix(col, vec3(0.42, 0.40, 0.38) * diffuse, clamp(cityLight, 0.0, 1.0) * 0.25 * day);
 
   // lava: glows by day, blazes at night, flickers slowly
-  float lava = X.a;
+  float lava = lavaV;
   float pulse = 0.8 + 0.2 * sin(uTime * 1.7 + n.x * 40.0) + 0.15 * vnoise(n * 300.0 + vec3(uTime * 0.3));
   col += vec3(1.0, 0.28, 0.03) * lava * pulse * (0.5 + 2.5 * night);
 
