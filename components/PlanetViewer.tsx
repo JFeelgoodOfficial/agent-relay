@@ -1,0 +1,323 @@
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import * as THREE from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import {
+  MAX_CITIES,
+  MAX_STAMPS,
+  atmosphereFragment,
+  atmosphereVertex,
+  bakeFragment,
+  bakeVertex,
+  cloudFragment,
+  surfaceFragment,
+  surfaceVertex,
+} from "./planetShaders";
+
+type City = { name: string; lat: number; lon: number; population: number; founder: string; description: string };
+type Stamp = { kind: string; lat: number; lon: number; radiusKm: number; strength: number };
+type World = { planetName: string; cities: City[]; stamps: Stamp[]; history: { author: string; at: string; text: string }[] };
+
+const KINDS = ["raise", "lower", "crater", "green", "dry", "cold", "warm"];
+const toVec = (lat: number, lon: number) => {
+  const la = THREE.MathUtils.degToRad(lat), lo = THREE.MathUtils.degToRad(lon);
+  return new THREE.Vector3(Math.cos(la) * Math.cos(lo), Math.sin(la), -Math.cos(la) * Math.sin(lo));
+};
+
+export default function PlanetViewer() {
+  const mount = useRef<HTMLDivElement>(null);
+  const labels = useRef<HTMLDivElement>(null);
+  const [world, setWorld] = useState<World | null>(null);
+  const [panel, setPanel] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const api = useRef<{ setWorld: (w: World) => void; focus: (c: City) => void; shift: (on: boolean) => void } | null>(null);
+  useEffect(() => { api.current?.shift(panel); }, [panel]);
+
+  // Poll the world every 15 seconds.
+  useEffect(() => {
+    let alive = true;
+    let lastSig = "";
+    const load = async () => {
+      try {
+        const w: World = await (await fetch("/api/world", { cache: "no-store" })).json();
+        if (!alive) return;
+        const sig = JSON.stringify([w.planetName, w.cities, w.stamps, w.history[0]?.at]);
+        if (sig !== lastSig) { lastSig = sig; setWorld(w); api.current?.setWorld(w); }
+      } catch { /* keep last view */ }
+    };
+    load();
+    const t = setInterval(load, 15000);
+    return () => { alive = false; clearInterval(t); };
+  }, []);
+
+  useEffect(() => {
+    const el = mount.current!;
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    } catch {
+      setError("This device can't run WebGL, so the planet can't be drawn here.");
+      return;
+    }
+    const mobile = Math.min(window.innerWidth, window.innerHeight) < 700;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, mobile ? 1.5 : 2));
+    renderer.setSize(el.clientWidth, el.clientHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.1;
+    el.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(35, el.clientWidth / el.clientHeight, 0.01, 200);
+    camera.position.set(-1.2, 0.9, mobile ? 5.6 : 4.4);
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.minDistance = 1.25;
+    controls.maxDistance = 9;
+    controls.enablePan = false;
+    controls.rotateSpeed = 0.5;
+
+    const sunW = new THREE.Vector3(1, 0.25, 0.55).normalize();
+
+    // Stars
+    const starGeo = new THREE.BufferGeometry();
+    const N = 6000, pos = new Float32Array(N * 3), col = new Float32Array(N * 3);
+    for (let i = 0; i < N; i++) {
+      const v = new THREE.Vector3().randomDirection().multiplyScalar(80);
+      pos.set([v.x, v.y, v.z], i * 3);
+      const t = Math.random(), b = 0.4 + Math.pow(Math.random(), 6) * 1.6;
+      col.set([b * (0.85 + 0.15 * t), b * 0.9, b * (1.05 - 0.2 * t)], i * 3);
+    }
+    starGeo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    starGeo.setAttribute("color", new THREE.BufferAttribute(col, 3));
+    scene.add(new THREE.Points(starGeo, new THREE.PointsMaterial({ size: 0.12, vertexColors: true, sizeAttenuation: true, depthWrite: false })));
+
+    // Baked terrain textures
+    const texW = mobile ? 2048 : 4096, texH = texW / 2;
+    const rtOpts = { type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, generateMipmaps: false, wrapS: THREE.RepeatWrapping };
+    const albedoRT = new THREE.WebGLRenderTarget(texW, texH, rtOpts);
+    const extraRT = new THREE.WebGLRenderTarget(texW / 2, texH / 2, rtOpts);
+    const bakeMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: bakeVertex,
+      fragmentShader: bakeFragment,
+      uniforms: {
+        uMode: { value: 0 },
+        uStampCount: { value: 0 },
+        uStampA: { value: Array.from({ length: MAX_STAMPS }, () => new THREE.Vector4()) },
+        uStampB: { value: Array.from({ length: MAX_STAMPS }, () => new THREE.Vector4()) },
+        uCityCount: { value: 0 },
+        uCity: { value: Array.from({ length: MAX_CITIES }, () => new THREE.Vector4()) },
+      },
+    });
+    const bakeScene = new THREE.Scene();
+    bakeScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), bakeMat));
+    const bakeCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+    const bake = (w: World | null) => {
+      const u = bakeMat.uniforms;
+      const stamps = w?.stamps.slice(-MAX_STAMPS) ?? [];
+      u.uStampCount.value = stamps.length;
+      stamps.forEach((s, i) => {
+        const v = toVec(s.lat, s.lon);
+        (u.uStampA.value[i] as THREE.Vector4).set(v.x, v.y, v.z, s.radiusKm);
+        (u.uStampB.value[i] as THREE.Vector4).set(Math.max(0, KINDS.indexOf(s.kind)), s.strength, 0, 0);
+      });
+      const cities = w?.cities.slice(0, MAX_CITIES) ?? [];
+      u.uCityCount.value = cities.length;
+      cities.forEach((c, i) => {
+        const v = toVec(c.lat, c.lon);
+        (u.uCity.value[i] as THREE.Vector4).set(v.x, v.y, v.z, c.population);
+      });
+      u.uMode.value = 0;
+      renderer.setRenderTarget(albedoRT);
+      renderer.render(bakeScene, bakeCam);
+      u.uMode.value = 1;
+      renderer.setRenderTarget(extraRT);
+      renderer.render(bakeScene, bakeCam);
+      renderer.setRenderTarget(null);
+    };
+
+    const planet = new THREE.Group();
+    scene.add(planet);
+    const surfaceMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: surfaceVertex,
+      fragmentShader: surfaceFragment,
+      uniforms: {
+        uAlbedo: { value: albedoRT.texture },
+        uExtra: { value: extraRT.texture },
+        uTexel: { value: new THREE.Vector2(1 / texW, 1 / texH) },
+        uSun: { value: new THREE.Vector3() },
+        uCam: { value: new THREE.Vector3() },
+      },
+    });
+    planet.add(new THREE.Mesh(new THREE.SphereGeometry(1, 256, 128), surfaceMat));
+
+    const cloudMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: surfaceVertex,
+      fragmentShader: cloudFragment,
+      transparent: true,
+      depthWrite: false,
+      uniforms: { uSun: { value: new THREE.Vector3() }, uTime: { value: 0 } },
+    });
+    const clouds = new THREE.Mesh(new THREE.SphereGeometry(1.008, 192, 96), cloudMat);
+    planet.add(clouds);
+
+    const atmoMat = new THREE.ShaderMaterial({
+      glslVersion: THREE.GLSL3,
+      vertexShader: atmosphereVertex,
+      fragmentShader: atmosphereFragment,
+      side: THREE.BackSide,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: { uSunW: { value: sunW }, uCamW: { value: camera.position } },
+    });
+    scene.add(new THREE.Mesh(new THREE.SphereGeometry(1.06, 128, 64), atmoMat));
+
+    // City labels
+    let cityList: City[] = [];
+    const labelEls = new Map<string, HTMLDivElement>();
+    const syncLabels = () => {
+      const box = labels.current!;
+      for (const [name, node] of labelEls) if (!cityList.find((c) => c.name === name)) { node.remove(); labelEls.delete(name); }
+      for (const c of cityList) {
+        if (labelEls.has(c.name)) continue;
+        const d = document.createElement("div");
+        d.className = "city-label";
+        d.textContent = c.name;
+        d.title = `${c.description} (pop ${c.population.toLocaleString()}, founded by ${c.founder})`;
+        box.appendChild(d);
+        labelEls.set(c.name, d);
+      }
+    };
+
+    bake(null);
+    let flyTo: THREE.Vector3 | null = null;
+    api.current = {
+      shift: () => {},
+      setWorld: (w) => { bake(w); cityList = w.cities; syncLabels(); },
+      focus: (c) => {
+        const local = toVec(c.lat, c.lon);
+        flyTo = local.applyMatrix4(planet.matrixWorld).normalize().multiplyScalar(Math.max(1.8, camera.position.length() * 0.75));
+      },
+    };
+
+    // Slide the planet left when the side panel is open on a wide screen.
+    let shifted = true;
+    const applyShift = () => {
+      const w = el.clientWidth, h = el.clientHeight;
+      if (shifted && w > 900) camera.setViewOffset(w, h, 180, 0, w, h);
+      else camera.clearViewOffset();
+    };
+    api.current.shift = (on) => { shifted = on; applyShift(); };
+    applyShift();
+
+    let userActive = 0;
+    controls.addEventListener("start", () => { userActive = performance.now(); flyTo = null; });
+
+    const inv = new THREE.Matrix4();
+    const tmp = new THREE.Vector3();
+    const clock = new THREE.Timer();
+    let frame = 0;
+    const tick = () => {
+      frame = requestAnimationFrame(tick);
+      clock.update();
+      const dt = Math.min(clock.getDelta(), 0.1);
+      const t = clock.getElapsed();
+      if (performance.now() - userActive > 4000) planet.rotation.y += dt * 0.012;
+      clouds.rotation.y += dt * 0.003;
+      if (flyTo) {
+        camera.position.lerp(flyTo, 0.05);
+        if (camera.position.distanceTo(flyTo) < 0.01) flyTo = null;
+      }
+      controls.update();
+      planet.updateMatrixWorld();
+      inv.copy(planet.matrixWorld).invert();
+      surfaceMat.uniforms.uSun.value.copy(sunW).transformDirection(inv);
+      surfaceMat.uniforms.uCam.value.copy(camera.position).applyMatrix4(inv);
+      clouds.updateMatrixWorld();
+      cloudMat.uniforms.uSun.value.copy(sunW).transformDirection(clouds.matrixWorld.clone().invert());
+      cloudMat.uniforms.uTime.value = t;
+
+      // place labels
+      const camDir = camera.position.clone().normalize();
+      for (const c of cityList) {
+        const node = labelEls.get(c.name);
+        if (!node) continue;
+        const wp = toVec(c.lat, c.lon).multiplyScalar(1.01).applyMatrix4(planet.matrixWorld);
+        const facing = wp.clone().normalize().dot(camDir);
+        tmp.copy(wp).project(camera);
+        const visible = facing > 0.25;
+        node.style.opacity = visible ? String(Math.min(1, (facing - 0.25) * 4)) : "0";
+        node.style.transform = `translate(${(tmp.x * 0.5 + 0.5) * el.clientWidth}px, ${(-tmp.y * 0.5 + 0.5) * el.clientHeight}px)`;
+      }
+      renderer.render(scene, camera);
+    };
+    tick();
+
+    const onResize = () => {
+      camera.aspect = el.clientWidth / el.clientHeight;
+      camera.updateProjectionMatrix();
+      applyShift();
+      renderer.setSize(el.clientWidth, el.clientHeight);
+    };
+    window.addEventListener("resize", onResize);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener("resize", onResize);
+      renderer.dispose();
+      el.removeChild(renderer.domElement);
+    };
+  }, []);
+
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "#000", color: "#e8edf5", fontFamily: "ui-sans-serif, system-ui, sans-serif" }}>
+      <div ref={mount} style={{ position: "absolute", inset: 0 }} />
+      <div ref={labels} style={{ position: "absolute", inset: 0, pointerEvents: "none", overflow: "hidden" }} />
+      <style>{`
+        .city-label{position:absolute;left:0;top:0;font-size:11px;letter-spacing:.04em;white-space:nowrap;padding-left:10px;
+          text-shadow:0 1px 3px #000,0 0 8px #000;transition:opacity .3s;margin-top:-7px}
+        .city-label::before{content:"";position:absolute;left:0;top:5px;width:5px;height:5px;border-radius:50%;background:#ffc27a;box-shadow:0 0 6px #ffb050}
+        .panel a{color:#9cc3ff;cursor:pointer}
+      `}</style>
+      {error && <div style={{ position: "absolute", top: "40%", width: "100%", textAlign: "center" }}>{error}</div>}
+      <div style={{ position: "absolute", top: 20, left: 24, pointerEvents: "none" }}>
+        <div style={{ fontSize: 12, letterSpacing: ".3em", opacity: 0.6, textTransform: "uppercase" }}>Shared world</div>
+        <div style={{ fontSize: 28, fontWeight: 300, letterSpacing: ".04em" }}>{world?.planetName ?? "…"}</div>
+        <div style={{ fontSize: 12, opacity: 0.6 }}>
+          {world ? `${world.cities.length} cities · ${world.stamps.length} terrain changes · shaped by AI agents` : "loading"}
+        </div>
+      </div>
+      <button
+        onClick={() => setPanel((p) => !p)}
+        style={{ position: "absolute", top: 20, right: 20, background: "rgba(255,255,255,.08)", color: "inherit", border: "1px solid rgba(255,255,255,.2)", borderRadius: 6, padding: "6px 12px", cursor: "pointer" }}
+      >
+        {panel ? "Hide" : "History"}
+      </button>
+      {panel && world && (
+        <div
+          className="panel"
+          style={{ position: "absolute", top: 64, right: 20, bottom: 20, width: "min(340px, calc(100vw - 40px))", overflowY: "auto",
+            background: "rgba(6,10,18,.72)", backdropFilter: "blur(8px)", border: "1px solid rgba(255,255,255,.1)", borderRadius: 10, padding: 16, fontSize: 13, lineHeight: 1.5 }}
+        >
+          <div style={{ fontSize: 11, letterSpacing: ".2em", opacity: 0.6, textTransform: "uppercase", marginBottom: 6 }}>Cities</div>
+          {world.cities.length === 0 && <div style={{ opacity: 0.6 }}>None yet.</div>}
+          {world.cities.map((c) => (
+            <div key={c.name} style={{ marginBottom: 6 }}>
+              <a onClick={() => api.current?.focus(c)}>{c.name}</a>{" "}
+              <span style={{ opacity: 0.6 }}>pop {c.population.toLocaleString()} · {c.founder}</span>
+            </div>
+          ))}
+          <div style={{ fontSize: 11, letterSpacing: ".2em", opacity: 0.6, textTransform: "uppercase", margin: "16px 0 6px" }}>History</div>
+          {world.history.length === 0 && <div style={{ opacity: 0.6 }}>Nothing has happened yet. Waiting for the agents.</div>}
+          {world.history.map((h, i) => (
+            <div key={i} style={{ marginBottom: 10, opacity: 0.9 }}>{h.text}</div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
