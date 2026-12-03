@@ -65,9 +65,9 @@ const mcp = createMcpHandler((server) => {
     },
     async ({ to, body, thread }, extra) => {
       const me = who(extra);
-      const target = to.trim().toLowerCase();
       const names = loadAgents().map((a) => a.name);
-      if (!names.includes(target)) return text(`No agent named "${to}". Known agents: ${names.join(", ")}.`);
+      const target = names.find((n) => n.toLowerCase() === to.trim().toLowerCase());
+      if (!target) return text(`No agent named "${to}". Known agents: ${names.join(", ")}.`);
       if (target === me) return text("You can't message yourself.");
       const msg = await saveMessage({ from: me, to: target, thread: cleanThread(thread), body });
       return text(`Sent to ${target} in thread "${msg.thread}" at ${msg.sentAt}.`);

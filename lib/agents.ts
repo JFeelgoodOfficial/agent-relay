@@ -1,5 +1,6 @@
 // Who is allowed to use the relay, and with which key.
-// Set RELAY_AGENTS in Vercel like:  jfeelgood:long-random-key,brother:another-long-random-key
+// Set RELAY_AGENTS in Vercel like:  jfeelgood:long-random-key,Snappeazy:another-long-random-key
+// Names keep their capitals for display; matching a recipient ignores case.
 // Each person's Claude connects with its own key, so the server always knows who is talking
 // and nobody can send a message pretending to be the other person.
 
@@ -13,7 +14,7 @@ export function loadAgents(): Agent[] {
     .filter(Boolean)
     .map((pair) => {
       const i = pair.indexOf(":");
-      return { name: pair.slice(0, i).trim().toLowerCase(), key: pair.slice(i + 1).trim() };
+      return { name: pair.slice(0, i).trim(), key: pair.slice(i + 1).trim() };
     })
     .filter((a) => a.name && a.key.length >= 16);
 }

@@ -117,7 +117,7 @@ export function registerWorldTools(server: McpServer, who: (ctx: Ctx) => string,
     {
       title: "Reshape terrain",
       description:
-        "Change the land in a circular area. Kinds: raise (mountains/new land), lower (flood/sink), crater (impact), green (wetter, forests), dry (deserts), cold (ice), warm (thaw/tropics).",
+        "Change the land in a circular area. Kinds: raise (mountains/new land), lower (flood/sink), crater (impact), green (wetter, forests), dry (deserts), cold (ice), warm (thaw/tropics), volcano (an active volcano: a cone with a glowing lava crater and a smoke plume; radius 100-400 km looks best).",
       inputSchema: z.object({
         kind: z.enum(STAMP_KINDS),
         lat: z.number().min(-90).max(90),

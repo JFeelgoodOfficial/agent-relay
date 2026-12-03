@@ -2,6 +2,7 @@
 
 export const MAX_STAMPS = 128;
 export const MAX_CITIES = 120;
+export const MAX_VOLCANOES = 16;
 
 const NOISE = /* glsl */ `
 uint pcg(uint v){ uint state = v * 747796405u + 2891336453u; uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u; return (word >> 22u) ^ word; }
@@ -46,7 +47,10 @@ uniform vec4 uCity[${MAX_CITIES}];   // xyz = center, w = population
 const float R = 6371.0;
 ${NOISE}
 
+float gLava = 0.0;    // lava glow, set by terrain()
+float gBasalt = 0.0;  // dark volcanic rock, set by terrain()
 vec3 terrain(vec3 p, float latDeg){
+  gLava = 0.0; gBasalt = 0.0;
   float elev = (fbm(p * 1.4 + vec3(3.1, 1.7, 5.3), 7) - 0.47) * 2.4;
   float r = ridged(p * 3.1 + vec3(11.0, 2.0, 7.0), 5);
   elev += pow(r, 3.0) * 0.9 * smoothstep(0.0, 0.18, elev);
@@ -65,6 +69,19 @@ vec3 terrain(vec3 p, float latDeg){
     else if (kind == 4) moist -= k * 0.6;
     else if (kind == 5) temp -= k * 0.7;
     else if (kind == 6) temp += k * 0.7;
+    else if (kind == 7) {
+      float t = d / a.w;
+      if (t < 1.0) {
+        elev += b.y * pow(1.0 - t, 1.6) * 0.6;
+        elev -= b.y * 0.15 * exp(-pow(t / 0.1, 2.0));
+        float core = exp(-pow(t / 0.13, 2.0));
+        // lava rivers: thin ridged lines of noise, fading down the slope
+        float river = 1.0 - abs(fbm(p * 70.0 + a.xyz * 50.0, 4) * 2.0 - 1.0);
+        float flows = (1.0 - smoothstep(0.1, 0.75, t)) * smoothstep(0.86, 0.97, river);
+        gLava += b.y * (core * 2.2 + flows * 1.4);
+        gBasalt = max(gBasalt, min(1.0, b.y * 1.2) * (1.0 - smoothstep(0.2, 1.0, t)));
+      }
+    }
   }
   temp -= max(elev, 0.0) * 0.4;
   return vec3(elev, temp, moist);
@@ -106,7 +123,7 @@ void main(){
       light += (core * 1.2 + sprawl * 0.6) * (0.35 + 0.18 * log(1.0 + c.w / 1000.0));
     }
     vec3 t = terrain(p, latDeg);
-    outColor = vec4(light, t.y, t.z, 1.0);
+    outColor = vec4(light, t.y, t.z, gLava);
     return;
   }
 
@@ -119,6 +136,7 @@ void main(){
     col = mix(col, vec3(0.75, 0.82, 0.88), 1.0 - smoothstep(0.02, 0.1, temp)); // sea ice
   } else {
     col = landColor(p, elev, temp, moist);
+    col = mix(col, vec3(0.06, 0.055, 0.055) * (0.8 + 0.4 * fbm(p * 90.0, 3)), clamp(gBasalt, 0.0, 1.0) * 0.85);
   }
   outColor = vec4(col, elev);
 }
@@ -142,6 +160,7 @@ uniform sampler2D uExtra;    // r city light, g temperature, b moisture
 uniform vec2 uTexel;
 uniform vec3 uSun;           // object space
 uniform vec3 uCam;           // object space
+uniform float uTime;
 ${LATLON_UV}
 ${NOISE}
 
@@ -170,7 +189,7 @@ void main(){
 
   float fine = fbm(n * 260.0, 3);
   vec3 albedo = water ? A.rgb : A.rgb * (0.86 + 0.28 * fine);
-  vec3 col = albedo * (diffuse * 1.35 + 0.015);
+  vec3 col = albedo * (diffuse * 1.35 + 0.03);
 
   if (water) {
     vec3 H = normalize(L + V);
@@ -194,6 +213,11 @@ void main(){
   // cities faintly visible by day
   col = mix(col, vec3(0.42, 0.40, 0.38) * diffuse, clamp(X.r, 0.0, 1.0) * 0.25 * day);
 
+  // lava: glows by day, blazes at night, flickers slowly
+  float lava = X.a;
+  float pulse = 0.8 + 0.2 * sin(uTime * 1.7 + n.x * 40.0) + 0.15 * vnoise(n * 300.0 + vec3(uTime * 0.3));
+  col += vec3(1.0, 0.28, 0.03) * lava * pulse * (0.5 + 2.5 * night);
+
   outColor = vec4(col, 1.0);
 }
 `;
@@ -204,7 +228,33 @@ in vec3 vPos;
 out vec4 outColor;
 uniform vec3 uSun;
 uniform float uTime;
+uniform float uCloudRot;      // clouds' rotation relative to the planet
+uniform int uVolcCount;
+uniform vec4 uVolc[${MAX_VOLCANOES}]; // xyz = position on planet, w = radius in radians
 ${NOISE}
+float gClear = 1.0; // 0 near volcanoes: their heat keeps the sky open
+float plumes(vec3 n){
+  gClear = 1.0;
+  // back into planet space
+  float c0 = cos(uCloudRot), s0 = sin(uCloudRot);
+  vec3 q = vec3(c0 * n.x + s0 * n.z, n.y, -s0 * n.x + c0 * n.z);
+  float total = 0.0;
+  for (int i = 0; i < ${MAX_VOLCANOES}; i++){
+    if (i >= uVolcCount) break;
+    vec3 v = uVolc[i].xyz;
+    vec3 e = normalize(cross(vec3(0.0, 1.0, 0.0), v) + vec3(1e-4));
+    vec3 nn = cross(v, e);
+    vec3 r = q - v;
+    float rad = uVolc[i].w;
+    gClear = min(gClear, smoothstep(rad * 0.3, rad * 1.0, length(r)));
+    float a = dot(r, e), b = dot(r, nn);
+    float w = rad * 0.12 + max(a, 0.0) * 0.3;
+    float body = exp(-pow(b / w, 2.0)) * smoothstep(rad * 0.05, rad * 0.35, a) * (1.0 - smoothstep(rad * 1.2, rad * 3.5, a));
+    float puff = fbm(q * 90.0 - e * uTime * 0.02, 4);
+    total += body * smoothstep(0.35, 0.65, puff) * 0.8;
+  }
+  return clamp(total, 0.0, 1.0);
+}
 void main(){
   vec3 n = normalize(vPos);
   float a = sin(uTime * 0.004), c = cos(uTime * 0.004);
@@ -216,6 +266,10 @@ void main(){
   float alpha = smoothstep(band - 0.03, band + 0.2, d);
   float day = smoothstep(-0.15, 0.3, dot(n, normalize(uSun)));
   vec3 col = vec3(1.0) * (0.04 + 1.15 * max(dot(n, normalize(uSun)), 0.0));
+  float smoke = plumes(n);
+  alpha *= gClear;
+  col = mix(col, vec3(0.55, 0.52, 0.5) * (0.05 + 1.1 * max(dot(n, normalize(uSun)), 0.0)), smoke);
+  alpha = max(alpha, smoke);
   outColor = vec4(col, alpha * (0.25 + 0.75 * day) * 0.92);
 }
 `;

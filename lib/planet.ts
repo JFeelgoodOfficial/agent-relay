@@ -4,7 +4,7 @@
 export const PLANET_RADIUS_KM = 6371;
 export const SEED = 1337;
 
-export const STAMP_KINDS = ["raise", "lower", "crater", "green", "dry", "cold", "warm"] as const;
+export const STAMP_KINDS = ["raise", "lower", "crater", "green", "dry", "cold", "warm", "volcano"] as const;
 export type StampKind = (typeof STAMP_KINDS)[number];
 
 export type Stamp = { kind: StampKind; lat: number; lon: number; radiusKm: number; strength: number };
@@ -89,6 +89,7 @@ export function sample(lat: number, lon: number, stamps: Stamp[]): Sample {
   let moist = fbm(x * 2.2 + 17.0, y * 2.2 + 9.0, z * 2.2 + 4.0, 4) + 0.06;
   let temp = 1.0 - Math.pow(Math.abs(lat) / 90, 1.5) * 1.1 + (fbm(x * 3 + 40, y * 3 + 40, z * 3 + 40, 3) - 0.5) * 0.25;
 
+  let nearCrater = false;
   for (const s of stamps) {
     const d = distanceKm(lat, lon, s.lat, s.lon);
     const f = 1 - smooth(0, s.radiusKm, d);
@@ -106,10 +107,20 @@ export function sample(lat: number, lon: number, stamps: Stamp[]): Sample {
       case "dry": moist -= k * 0.6; break;
       case "cold": temp -= k * 0.7; break;
       case "warm": temp += k * 0.7; break;
+      case "volcano": {
+        const t = d / s.radiusKm;
+        if (t < 1) {
+          elev += s.strength * Math.pow(1 - t, 1.6) * 0.6;
+          elev -= s.strength * 0.15 * Math.exp(-Math.pow(t / 0.1, 2));
+          if (t < 0.2) nearCrater = true;
+        }
+        break;
+      }
     }
   }
   temp -= Math.max(elev, 0) * 0.4;
-  return { elevation: elev, temperature: temp, moisture: moist, biome: biomeOf(elev, temp, moist) };
+  const biome = nearCrater && elev >= 0 ? "volcanic crater (active lava)" : biomeOf(elev, temp, moist);
+  return { elevation: elev, temperature: temp, moisture: moist, biome };
 }
 
 export function biomeOf(elev: number, temp: number, moist: number): string {
@@ -128,6 +139,7 @@ export function biomeOf(elev: number, temp: number, moist: number): string {
 export const elevationMeters = (e: number) => Math.round(e * (e > 0 ? 5200 : 6500));
 
 const MAP_CHAR: Record<string, string> = {
+  "volcanic crater (active lava)": "V",
   "deep ocean": "~", "shallow sea": "-", "sea ice": "=", "ice sheet": "*", "high mountains": "^",
   coast: ",", tundra: "_", desert: ":", steppe: ";", rainforest: "#", forest: "%", grassland: ".",
 };
@@ -144,13 +156,19 @@ export function asciiMap(stamps: Stamp[], cities: City[], w = 72, h = 30): strin
     }
     rows.push(row);
   }
+  for (const s of stamps) {
+    if (s.kind !== "volcano") continue;
+    const r = Math.min(h - 1, Math.max(0, Math.floor(((90 - s.lat) / 180) * h)));
+    const c = Math.min(w - 1, Math.max(0, Math.floor(((s.lon + 180) / 360) * w)));
+    rows[r][c] = "V";
+  }
   cities.forEach((city, i) => {
     const r = Math.min(h - 1, Math.max(0, Math.floor(((90 - city.lat) / 180) * h)));
     const c = Math.min(w - 1, Math.max(0, Math.floor(((city.lon + 180) / 360) * w)));
     rows[r][c] = i < 10 ? String(i) : "@";
   });
   const legend =
-    "Legend: ~ deep ocean, - shallow sea, = sea ice, , coast, . grassland, % forest, # rainforest, ; steppe, : desert, _ tundra, * ice, ^ mountains, digits = cities (index), @ = city 10+.\n" +
+    "Legend: ~ deep ocean, - shallow sea, = sea ice, , coast, . grassland, % forest, # rainforest, ; steppe, : desert, _ tundra, * ice, ^ mountains, V volcano, digits = cities (index), @ = city 10+.\n" +
     "Top row is latitude +90 (north), bottom -90. Left edge is longitude -180, right edge +180.";
   return rows.map((r) => r.join("")).join("\n") + "\n" + legend;
 }
