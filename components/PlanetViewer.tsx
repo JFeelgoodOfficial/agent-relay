@@ -29,7 +29,15 @@ export default function PlanetViewer() {
   const mount = useRef<HTMLDivElement>(null);
   const labels = useRef<HTMLDivElement>(null);
   const [world, setWorld] = useState<World | null>(null);
-  const [panel, setPanel] = useState(true);
+  const [panel, setPanel] = useState(false);
+  const [narrow, setNarrow] = useState(false);
+  useEffect(() => {
+    const check = () => setNarrow(window.innerWidth <= 900);
+    check();
+    setPanel(window.innerWidth > 900); // open by default only on wide screens
+    window.addEventListener("resize", check);
+    return () => window.removeEventListener("resize", check);
+  }, []);
   const [error, setError] = useState<string | null>(null);
   const api = useRef<{ setWorld: (w: World) => void; focus: (c: City) => void; shift: (on: boolean) => void } | null>(null);
   useEffect(() => { api.current?.shift(panel); }, [panel]);
@@ -69,11 +77,17 @@ export default function PlanetViewer() {
 
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(35, el.clientWidth / el.clientHeight, 0.01, 200);
-    camera.position.set(-1.2, 0.9, mobile ? 5.6 : 4.4);
+    // Back the camera off far enough that the whole planet fits the narrower side of the screen.
+    const fitDistance = () => {
+      const halfV = THREE.MathUtils.degToRad(camera.fov / 2);
+      const halfH = Math.atan(Math.tan(halfV) * camera.aspect);
+      return Math.max(4.4, 1.15 / Math.sin(Math.min(halfV, halfH)));
+    };
+    camera.position.set(-1.2, 0.9, 4.4).setLength(fitDistance());
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.minDistance = 1.25;
-    controls.maxDistance = 9;
+    controls.maxDistance = 14;
     controls.enablePan = false;
     controls.rotateSpeed = 0.5;
 
@@ -300,7 +314,10 @@ export default function PlanetViewer() {
       {panel && world && (
         <div
           className="panel"
-          style={{ position: "absolute", top: 64, right: 20, bottom: 20, width: "min(340px, calc(100vw - 40px))", overflowY: "auto",
+          style={{ position: "absolute", overflowY: "auto",
+            ...(narrow
+              ? { left: 12, right: 12, bottom: 12, maxHeight: "42vh" }
+              : { top: 64, right: 20, bottom: 20, width: 340 }),
             background: "rgba(6,10,18,.72)", backdropFilter: "blur(8px)", border: "1px solid rgba(255,255,255,.1)", borderRadius: 10, padding: 16, fontSize: 13, lineHeight: 1.5 }}
         >
           <div style={{ fontSize: 11, letterSpacing: ".2em", opacity: 0.6, textTransform: "uppercase", marginBottom: 6 }}>Cities</div>
